@@ -25,6 +25,9 @@
   .b-detached { background: var(--gray); }
   .b-running  { background: var(--blue); }  .b-done { background: var(--green); }
   .b-error, .b-cancelled { background: var(--red); }
+  .b-complete { background: var(--green); } .b-incomplete { background: var(--red); }
+  .b-scanned  { background: var(--green); } .b-gap { background: var(--red); }
+  .b-missing  { background: var(--gray); }  .b-blocking { background: var(--red); }
   button { font-size: 13px; padding: 5px 12px; border: 1px solid #d0d7de; border-radius: 6px;
            background: #f6f8fa; cursor: pointer; }
   button:hover { background: #eaeef2; }
@@ -70,11 +73,15 @@
   <button onclick="startLongQuery()">模拟旧月长查询</button>
   <input id="lq-sec" type="number" value="120" min="5" max="3600"> 秒
   <button class="warn" onclick="cancelLongQuery()">取消长查询</button>
+  <button class="warn" onclick="holdTableLock()">模拟月表占锁</button>
+  <input id="tl-sec" type="number" value="20" min="1" max="600"> 秒
+  <button onclick="cancelTableLock()">取消占锁</button>
   <button onclick="resetAll()">复位：重新挂接已摘月份</button>
   <button onclick="refresh()">立即刷新</button>
   <div class="muted" style="margin-top:6px">
     流程演示：先“模拟旧月长查询”→ 对旧月点“摘除”→ 摘除停在“待完成”期间点“写入本月日志”（应毫秒级返回，不被阻塞）→
     “取消长查询”后摘除自动完成。中途重启服务可观察到状态仍是“待完成”，再点“重试完成摘除”即可续做。
+    “模拟月表占锁”对下方追溯面板所选起始月持 ACCESS EXCLUSIVE 锁，演示扫描 800ms 等锁退让。
   </div>
 </section>
 
@@ -92,6 +99,25 @@
     <thead><tr><th>时间</th><th>类型</th><th>标题</th><th>状态</th><th>详情</th></tr></thead>
     <tbody><tr><td colspan="5" class="muted">（无）</td></tr></tbody>
   </table>
+</section>
+
+<section>
+  <h2>故障时段 ERROR 追溯 <span class="hint">按相交自然月直查物理月表：挂接中 / 待完成 / 已摘下都查 · 单月等锁上限 800ms · 最多 12 个自然月 · 含起不含止</span></h2>
+  <div class="ops" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center">
+    <label>网关 <input id="err-gw" type="text" value="gw-0" style="width:80px"></label>
+    <label>UTC 起 <input id="err-start" type="text" style="width:210px"></label>
+    <label>UTC 止 <input id="err-end" type="text" style="width:210px"></label>
+    <label>条数 N <input id="err-limit" type="number" value="20" min="1" max="100" style="width:70px"></label>
+    <button class="primary" onclick="queryErrors()">查询最近 N 条 ERROR</button>
+    <button onclick="fillErrRange()">填入近 60 天</button>
+  </div>
+  <div class="muted" style="margin:6px 0">时间为 UTC ISO 8601（如 2026-10-01T00:00:00Z）；只返回 level=ERROR，按 ts、id 倒序。</div>
+  <div id="err-summary" style="margin:8px 0"></div>
+  <table id="err-month-table" style="margin-bottom:10px">
+    <thead><tr><th>月表</th><th>月份</th><th>挂接状态</th><th>扫描结果</th><th>等锁耗时</th><th>缺查原因 / 是否影响结论</th></tr></thead>
+    <tbody><tr><td colspan="6" class="muted">（尚未查询）</td></tr></tbody>
+  </table>
+  <pre id="err-out">（尚未查询）</pre>
 </section>
 
 <div class="cols">
@@ -234,6 +260,77 @@ async function queryArchive(m) {
   } catch (e) { toast(e.message); }
 }
 
+// ------------------------------------------------ 故障时段 ERROR 追溯
+function isoUTC(d) { return d.toISOString().replace(/\.\d{3}Z$/, 'Z'); }
+function fillErrRange() {
+  const end = new Date();
+  const start = new Date(end.getTime() - 60 * 24 * 3600 * 1000);
+  $('#err-start').value = isoUTC(start);
+  $('#err-end').value = isoUTC(end);
+}
+function holdTableLock() {
+  const month = ($('#err-start').value || '').slice(0, 7);
+  if (!month) { toast('请先填入 UTC 起始时间（取其月份作为占锁对象）'); return; }
+  const seconds = parseInt($('#tl-sec').value || '20', 10);
+  api('/api/simulate/table-lock', { method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ month, seconds }) })
+    .then(r => toast(`已对 ${r.month} 月表发起独占占锁 ${r.seconds}s`))
+    .catch(e => toast('占锁失败: ' + e.message));
+  refresh();
+}
+async function cancelTableLock() {
+  try { const r = await api('/api/simulate/table-lock/cancel', { method: 'POST' });
+    toast('已取消 ' + r.cancelled + ' 个占锁会话'); } catch (e) { toast(e.message); }
+  refresh();
+}
+async function queryErrors() {
+  const gw = $('#err-gw').value.trim();
+  const s = $('#err-start').value.trim(), e = $('#err-end').value.trim();
+  const n = parseInt($('#err-limit').value || '20', 10);
+  if (!gw || !s || !e) { toast('网关、起止时间均必填'); return; }
+  let r;
+  try {
+    const q = new URLSearchParams({ gateway: gw, start: s, end: e, limit: n });
+    r = await api('/api/logs/errors?' + q.toString());
+  } catch (err) { toast('查询失败: ' + err.message); return; }
+
+  const badge = r.complete
+    ? '<span class="badge b-complete">结果查全</span>'
+    : '<span class="badge b-incomplete">结果不完整</span>';
+  const gapNote = r.blocking_gaps.length
+    ? '，影响结论的缺查月份：' + r.blocking_gaps.map(g => g.month).join('、')
+    : (r.all_gaps.length ? '，缺查月份均早于第 N 条，不影响本次结论' : '');
+  $('#err-summary').innerHTML =
+    `${badge} 返回 ${r.returned}/${r.query.limit} 条 · 涉及 ${r.query.months_in_range} 个自然月 · ` +
+    `总耗时 ${r.elapsed_ms}ms（单月等锁上限 800ms）<span class="muted">${esc(gapNote)}</span>`;
+
+  const blocking = new Set(r.blocking_gaps.map(g => g.month));
+  const mb = $('#err-month-table tbody'); mb.innerHTML = '';
+  for (const m of r.months) {
+    const stateBadge = m.state === 'missing'
+      ? '<span class="badge b-missing">缺表</span>'
+      : `<span class="badge b-${m.state}">${STATE_LABEL[m.state] || m.state}</span>`;
+    const scanBadge = m.scanned
+      ? `<span class="badge b-scanned">已查 ${m.returned} 条 ERROR</span>`
+      : (m.state === 'missing'
+          ? '<span class="badge b-missing">未查</span>'
+          : '<span class="badge b-gap">缺查</span>');
+    const wait = m.lock_wait_ms === null ? '—' : m.lock_wait_ms + 'ms';
+    const reason = m.scanned ? '—' :
+      `${esc(m.reason || '')}` +
+      (blocking.has(m.month) ? ' <span class="badge b-blocking">影响结论</span>'
+                             : (m.scanned ? '' : ' <span class="muted">不影响本次结论</span>'));
+    mb.insertAdjacentHTML('beforeend',
+      `<tr><td>${esc(m.table)}</td><td>${m.month}</td><td>${stateBadge}</td>
+       <td>${scanBadge}</td><td>${wait}</td><td>${reason}</td></tr>`);
+  }
+  $('#err-out').textContent = r.rows.length
+    ? fmtRows(r.rows)
+    : '（时段内未查到 ERROR；' + (r.complete ? '全部月表已查全' : '存在缺查月份，见上表') + '）';
+}
+
+fillErrRange();
 refresh();
 setInterval(refresh, 3000);
 </script>

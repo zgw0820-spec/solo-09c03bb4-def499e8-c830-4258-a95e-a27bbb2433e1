@@ -11,6 +11,17 @@
 - 本应用不保存任何分区状态，页面展示的 挂接中/待完成/已摘下 完全来自数据库
   系统目录，操作中断或服务重启后依然准确。
 
+故障时段 ERROR 追溯（GET /api/logs/errors）：
+- 不查父表、按与 [start, end) 相交的自然月逐张直查物理月表，因此挂接中、
+  待完成、已摘下三种状态的月表都会被查到；摘除切换全程物理表不消失、不重名，
+  每张月表按名直查恰好一次，天然不漏读、不重复。
+- 每张月表使用独立连接并 SET lock_timeout=800ms，等锁期间不持有任何其他
+  月表的锁（连接即用即关）；缺表/等锁超时只记为该月“缺查”，其余月份照查照显示。
+- 合并全部月表结果按 (ts DESC, id DESC) 取前 N 条；查全判定：
+  · 不足 N 条：必须所有相交月表都查到才算查全；
+  · 达到 N 条：仅当每个缺查月表的上界都早于第 N 条时间（该月不可能再有
+    更晚的行挤进前 N）才算查全，否则标记不完整并列出影响结论的月份与原因。
+
 实测踩过的坑（本代码已规避，详见 README）：
 1. 杀掉发起 DETACH CONCURRENTLY 的客户端（如重启服务）不会取消服务端
    第二阶段等待（PG 默认 client_connection_check_interval=0），快照条件
@@ -27,10 +38,10 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import psycopg
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel
@@ -43,6 +54,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 轮询/查询连接的锁等待上限：必须小于 deadlock_timeout(默认1s)，
 # 保证与 FINALIZE 竞争时永远是我们退让，摘除作业绝不当死锁牺牲品。
 POLL_LOCK_TIMEOUT_MS = 800
+# 故障追溯扫描每张月表的等锁上限（需求硬性要求 800ms）。
+ERROR_SCAN_LOCK_TIMEOUT_MS = 800
+# 一次故障追溯最多涉及的自然月数（需求硬性要求 12）。
+ERROR_SCAN_MAX_MONTHS = 12
+ERROR_SCAN_APP_NAME = "error_scan"
+TABLE_LOCK_APP_NAME = "table_lock_sim"
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -73,6 +90,32 @@ def month_of(part: str) -> str:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- 月份工具
+
+def month_start(dt: datetime) -> datetime:
+    """dt 所在自然月的起点（UTC 带时区）。"""
+    return dt.replace(year=dt.year, month=dt.month, day=1,
+                      hour=0, minute=0, second=0, microsecond=0)
+
+
+def add_months(dt: datetime, n: int) -> datetime:
+    """加 n 个自然月（n 可为负），日始终为 1 号，不会有月末进位问题。"""
+    total = dt.month - 1 + n
+    year = dt.year + total // 12
+    month = total % 12 + 1
+    return dt.replace(year=year, month=month)
+
+
+def iter_intersecting_months(start: datetime, end: datetime):
+    """生成与 [start, end) 相交的全部自然月 (month_str, lower, upper)，按时间升序。"""
+    cur = month_start(start)
+    last = month_start(end - timedelta(microseconds=1))
+    while cur <= last:
+        nxt = add_months(cur, 1)
+        yield cur.strftime("%Y-%m"), cur, nxt
+        cur = nxt
 
 
 # ---------------------------------------------------------------- 目录状态（唯一事实来源）
@@ -315,7 +358,8 @@ def state():
                    EXTRACT(EPOCH FROM now() - xact_start)::int AS xact_age_s,
                    left(query, 72) AS query
             FROM pg_stat_activity
-            WHERE application_name IN ('long_query_sim', 'detach_job')
+            WHERE application_name IN ('long_query_sim', 'detach_job',
+                                       'table_lock_sim', 'error_scan')
             ORDER BY application_name
             """
         ).fetchall()
@@ -415,9 +459,212 @@ def archive(month: str, limit: int = 20):
                 f'SELECT id, ts, gateway, level, message FROM "{name}" '
                 "ORDER BY ts DESC LIMIT %s", (limit,),
             ).fetchall()
-    except psycopg.errors.LockTimeout:
+    except psycopg.errors.LockNotAvailable:
         raise HTTPException(409, f"月表 {name} 正被摘除操作锁定，请稍后重试")
     return {"table": name, "state": st, "total": total, "rows": rows}
+
+
+# ---------------------------------------------------------------- 故障时段 ERROR 追溯
+
+def _scan_one_month(month: str, lower: datetime, upper: datetime,
+                    start: datetime, end: datetime, gateway: str) -> dict:
+    """直查单张物理月表。独立连接 + lock_timeout=800ms，返回即关连接——
+    因此等锁期间绝不持有其他月表的锁，任何时刻最多只碰一张月表。
+
+    挂接中 / 待完成 / 已摘下的月表都按物理表名直查，状态只用于页面标注，
+    不影响是否查询；缺表、等锁超时等异常只记录为该月“缺查”，不抛出。
+    """
+    name = part_name(month)
+    info = {"month": month, "table": name, "state": "unknown",
+            "scanned": False, "returned": 0, "lock_wait_ms": None,
+            "reason": None, "upper_bound": upper.isoformat()}
+    # 先在不打开月表的连接上读目录状态（to_regclass / pg_inherits 都不锁月表）。
+    with connect() as cat:
+        info["state"] = partition_state(cat, month)
+    if info["state"] == "missing":
+        info["reason"] = "月表不存在（缺表）"
+        return info, []
+    # 与时段的实际相交区间：月边界 ∩ [start, end)，含起不含止。
+    lo, hi = max(lower, start), min(upper, end)
+    c = None
+    t0 = time.time()
+    try:
+        c = connect()
+        # SET 不支持绑定参数，用 set_config 传值；application_name 是受信常量。
+        c.execute("SELECT set_config('application_name', %s, false)",
+                  (ERROR_SCAN_APP_NAME,))
+        c.execute(f"SET lock_timeout = '{ERROR_SCAN_LOCK_TIMEOUT_MS}ms'")
+        # 标识符来自固定格式的月份字符串（YYYY_M_M），名称本身受 part_name 约束；
+        # 时间/网关全部走参数化，杜绝注入。
+        rows = c.execute(
+            f'SELECT id, ts, gateway, level, message FROM "{name}" '
+            "WHERE gateway = %s AND level = 'ERROR' AND ts >= %s AND ts < %s "
+            "ORDER BY ts DESC, id DESC",
+            (gateway, lo, hi),
+        ).fetchall()
+        info["lock_wait_ms"] = round((time.time() - t0) * 1000, 1)
+        info["scanned"] = True
+        info["returned"] = len(rows)
+        return info, rows
+    except psycopg.errors.LockNotAvailable:
+        info["lock_wait_ms"] = ERROR_SCAN_LOCK_TIMEOUT_MS
+        info["reason"] = (f"等锁超过 {ERROR_SCAN_LOCK_TIMEOUT_MS}ms"
+                          "（月表正被摘除/占锁，已按上限退让）")
+        return info, []
+    except psycopg.errors.UndefinedTable:
+        # 竞态兜底：目录检查后表被 DROP（本演示环境不会发生，但语义上按缺表处理）。
+        info["state"] = "missing"
+        info["reason"] = "月表不存在（查询时已被删除）"
+        return info, []
+    except Exception as e:  # 单月失败不拖垮整次追溯
+        info["reason"] = f"查询失败: {str(e).strip()[:200]}"
+        return info, []
+    finally:
+        if c is not None:
+            c.close()  # 关键：进下一张月表前释放本张月表的全部锁
+
+
+@app.get("/api/logs/errors")
+def errors(
+    gateway: str = Query(..., min_length=1, description="网关标识，如 gw-0"),
+    start: datetime = Query(..., description="UTC 起始时间（含），ISO 8601"),
+    end: datetime = Query(..., description="UTC 结束时间（不含），ISO 8601"),
+    limit: int = Query(..., ge=1, le=100, description="返回条数 N，1~100"),
+):
+    """故障时段 ERROR 追溯：按相交自然月直查物理月表，返回最近 N 条 ERROR。
+
+    - 只查与 [start, end) 相交的月表，最多 12 个自然月；
+    - 挂接中/待完成/已摘下的月表都查，切换时不漏读、不重复；
+    - 单月等锁最多 800ms，等锁时不持有其他月表锁；缺表/超时照样返回已查到的记录；
+    - complete 标识结果是否查全，不完整时 gaps 列出影响结论的月份和原因。
+    """
+    if start.tzinfo is None or end.tzinfo is None:
+        raise HTTPException(400, "start/end 必须带时区信息（建议 UTC，如 2026-10-01T00:00:00Z）")
+    start = start.astimezone(timezone.utc)
+    end = end.astimezone(timezone.utc)
+    if start >= end:
+        raise HTTPException(400, "时间范围非法：start 必须早于 end（含起不含止）")
+    months = list(iter_intersecting_months(start, end))
+    if len(months) > ERROR_SCAN_MAX_MONTHS:
+        raise HTTPException(
+            400, f"时间范围涉及 {len(months)} 个自然月，"
+                 f"超过上限 {ERROR_SCAN_MAX_MONTHS} 个自然月，请缩小范围")
+
+    t0 = time.time()
+    month_infos, all_rows = [], []
+    # 从最近的月份往前查，符合“找最后几条错误”的直觉；月间互不持锁，顺序不影响正确性。
+    for month, lower, upper in reversed(months):
+        info, rows = _scan_one_month(month, lower, upper, start, end, gateway)
+        month_infos.append(info)
+        all_rows.extend(rows)
+
+    all_rows.sort(key=lambda r: (r["ts"], r["id"]), reverse=True)
+    rows = all_rows[:limit]
+    gaps = [m for m in month_infos if not m["scanned"]]
+
+    # 查全判定（见模块 docstring）：
+    # - 不足 N 条：任何缺查月都可能补足结果 → 有缺查即不完整；
+    # - 达到 N 条：只有“缺查月上界 <= 第 N 条时间”（即该月所有行都更早，
+    #   不可能挤进前 N）才不影响结论；上界严格晚于第 N 条时间的缺查月即影响结论。
+    nth_ts = rows[-1]["ts"] if rows else None
+    blocking_gaps = []
+    if len(rows) < limit:
+        blocking_gaps = gaps
+        complete = not gaps
+    else:
+        for g in gaps:
+            upper = datetime.fromisoformat(g["upper_bound"])
+            if upper > nth_ts:
+                blocking_gaps.append(g)
+        complete = not blocking_gaps
+
+    return {
+        "query": {"gateway": gateway,
+                  "start": start.isoformat(), "end": end.isoformat(),
+                  "limit": limit, "months_in_range": len(months)},
+        "complete": complete,
+        "returned": len(rows),
+        "nth_ts": nth_ts.isoformat() if nth_ts else None,
+        "elapsed_ms": round((time.time() - t0) * 1000, 1),
+        "rows": rows,
+        "months": month_infos,  # 每张相交月表的扫描情况（含缺查原因）
+        "blocking_gaps": [{"month": g["month"], "table": g["table"],
+                           "state": g["state"], "reason": g["reason"],
+                           "upper_bound": g["upper_bound"]} for g in blocking_gaps],
+        "all_gaps": [{"month": g["month"], "table": g["table"],
+                      "state": g["state"], "reason": g["reason"],
+                      "upper_bound": g["upper_bound"]} for g in gaps],
+    }
+
+
+# ---------------------------------------------------------------- 模拟：月表占锁
+
+class TableLockReq(BaseModel):
+    month: str
+    seconds: int = 20
+
+
+def table_lock_worker(jid: str, month: str, seconds: int):
+    """在独立事务里对月表持 ACCESS EXCLUSIVE 锁，模拟摘除 FINALIZE 的占锁效果，
+    用于演示故障追溯扫描的 lock_timeout=800ms 退让行为。"""
+    c = None
+    try:
+        c = connect_txn()
+        c.execute("SELECT set_config('application_name', %s, false)",
+                  (TABLE_LOCK_APP_NAME,))
+        name = part_name(month)
+        missing = c.execute("SELECT to_regclass(%s) AS t",
+                            (f"public.{name}",)).fetchone()["t"]
+        if not missing:
+            set_job(jid, status="error", detail=f"月表 {name} 不存在，无法占锁")
+            c.rollback()
+            return
+        c.execute(f'LOCK TABLE "{name}" IN ACCESS EXCLUSIVE MODE')
+        set_job(jid, status="running", pid=c.info.backend_pid,
+                detail=f"已持有 {name} 的 ACCESS EXCLUSIVE 锁，pg_sleep({seconds}) 中")
+        c.execute("SELECT pg_sleep(%s)", (seconds,))
+        c.commit()
+        set_job(jid, status="done", detail="占锁结束，锁已释放")
+    except Exception as e:
+        msg = str(e).strip()
+        status = "cancelled" if "cancel" in msg.lower() else "error"
+        set_job(jid, status=status, detail=msg)
+        if c is not None:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+    finally:
+        if c is not None:
+            c.close()
+
+
+@app.post("/api/simulate/table-lock")
+def simulate_table_lock(req: TableLockReq):
+    """模拟月表被独占（等价 FINALIZE 持锁效果），用于演示追溯扫描的 800ms 退让。"""
+    check_month(req.month)
+    seconds = max(1, min(req.seconds, 600))
+    with connect() as c:
+        if partition_state(c, req.month) == "missing":
+            raise HTTPException(404, f"月表 {part_name(req.month)} 不存在")
+    if running_job("table_lock"):
+        raise HTTPException(409, "已有月表占锁模拟在跑")
+    jid = new_job("table_lock", f"占锁 {part_name(req.month)} {seconds}s")
+    threading.Thread(target=table_lock_worker,
+                     args=(jid, req.month, seconds), daemon=True).start()
+    return {"job_id": jid, "month": req.month, "seconds": seconds}
+
+
+@app.post("/api/simulate/table-lock/cancel")
+def cancel_table_lock():
+    """取消月表占锁模拟后端（按 application_name 定位，重启后的僵尸会话也能清）。"""
+    with connect() as c:
+        rows = c.execute(
+            "SELECT pid, pg_cancel_backend(pid) AS ok FROM pg_stat_activity "
+            "WHERE application_name = %s AND pid <> pg_backend_pid()",
+            (TABLE_LOCK_APP_NAME,),
+        ).fetchall()
+    return {"cancelled": sum(1 for r in rows if r["ok"])}
 
 
 class LongQueryReq(BaseModel):
